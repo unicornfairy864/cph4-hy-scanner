@@ -79,13 +79,14 @@ const platform = wx as unknown as {
   createOffscreenCanvas(options: { type: '2d'; width: number; height: number }): Canvas;
   createWorker(scriptPath: string): ImageWorker;
   canvasToTempFilePath(options: {
-    canvas: Canvas; fileType: 'jpg'; quality: number;
+    canvas: Canvas; fileType: 'jpg'; quality: number; destWidth: number; destHeight: number;
     success: (result: { tempFilePath: string }) => void; fail: (error: unknown) => void;
   }): void;
 };
 
 const MAX_WORKING_EDGE = 2400;
 const MAX_ORIENTATION_EDGE = 4096;
+const IMAGE_IO_TIMEOUT = 8000;
 const DETECTION_DECODE_TIMEOUT = 3000;
 const DETECTION_TIMEOUT = 10000;
 let pending: Promise<unknown> = Promise.resolve();
@@ -101,6 +102,33 @@ function serialize<T>(work: () => Promise<T>): Promise<T> {
   return current;
 }
 
+function imageIO<T>(
+  message: string,
+  start: (resolve: (result: T) => void, reject: (error: unknown) => void) => void,
+  discardLateResult?: (result: T) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error(message));
+    }, IMAGE_IO_TIMEOUT);
+    const fail = (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    try {
+      start((result) => {
+        clearTimeout(timer);
+        if (expired) discardLateResult?.(result);
+        else resolve(result);
+      }, fail);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 function canvas2d() {
   const canvas = platform.createOffscreenCanvas({ type: '2d', width: 1, height: 1 });
   function context(): CanvasContext {
@@ -111,7 +139,7 @@ function canvas2d() {
   return { canvas, context };
 }
 
-function loadImage(canvas: Canvas, imagePath: string, timeoutMs?: number): Promise<CanvasImage> {
+function loadImage(canvas: Canvas, imagePath: string, timeoutMs = IMAGE_IO_TIMEOUT): Promise<CanvasImage> {
   return new Promise((resolve, reject) => {
     const image = canvas.createImage();
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -129,12 +157,10 @@ function loadImage(canvas: Canvas, imagePath: string, timeoutMs?: number): Promi
       cleanup();
       reject(new Error('无法读取这张图片'));
     };
-    if (timeoutMs !== undefined) {
-      timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error('读取图片超时'));
-      }, timeoutMs);
-    }
+    timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error('读取图片超时'));
+    }, timeoutMs);
     try {
       image.src = imagePath;
     } catch (error) {
@@ -153,35 +179,47 @@ function temporaryPath(): string {
   return `${wx.env.USER_DATA_PATH}/scan-image-${Date.now()}-${temporaryCounter++}.jpg`;
 }
 
+function discardImage(filePath: string): void {
+  wx.getFileSystemManager().unlink({ filePath, fail: () => undefined });
+}
+
 function writeFile(filePath: string, data: ArrayBuffer | string, encoding?: 'base64'): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return imageIO('保存处理后的图片超时', (resolve, reject) => {
     wx.getFileSystemManager().writeFile({
       filePath, data, encoding, success: () => resolve(), fail: () => reject(new Error('无法保存处理后的图片')),
     });
-  });
+  }, () => discardImage(filePath));
 }
 
 async function exportJpeg(canvas: Canvas, quality: number): Promise<string> {
-  try {
-    return await new Promise<string>((resolve, reject) => {
-      platform.canvasToTempFilePath({
-        canvas, fileType: 'jpg', quality,
-        success: ({ tempFilePath }) => resolve(tempFilePath), fail: reject,
-      });
-    });
-  } catch (error) {
-    if (!canvas.toDataURL) throw error;
-    const url = canvas.toDataURL('image/jpeg', quality);
-    const prefix = 'data:image/jpeg;base64,';
-    if (!url.startsWith(prefix)) throw new Error('无法将画布导出为 JPG');
-    const path = temporaryPath();
-    await writeFile(path, url.slice(prefix.length), 'base64');
-    return path;
+  // Some WeChat runtimes cannot export an offscreen canvas through canvasToTempFilePath.
+  if (canvas.toDataURL) {
+    try {
+      const url = canvas.toDataURL('image/jpeg', quality);
+      const prefix = /^data:image\/jpe?g;base64,/i.exec(url)?.[0];
+      if (prefix && url.length > prefix.length) {
+        const path = temporaryPath();
+        await writeFile(path, url.slice(prefix.length), 'base64');
+        return path;
+      }
+    } catch {
+      // Fall back to the file API if this runtime cannot encode or write a data URL.
+    }
   }
+  return imageIO<string>('导出 JPG 超时，请重试', (resolve, reject) => {
+    platform.canvasToTempFilePath({
+      canvas, fileType: 'jpg', quality, destWidth: canvas.width, destHeight: canvas.height,
+      success: ({ tempFilePath }) => {
+        if (tempFilePath) resolve(tempFilePath);
+        else reject(new Error('无法将画布导出为 JPG'));
+      },
+      fail: () => reject(new Error('无法将画布导出为 JPG')),
+    });
+  }, discardImage);
 }
 
 function readFile(filePath: string): Promise<ArrayBuffer | null> {
-  return new Promise((resolve) => {
+  return imageIO('读取图片文件超时', (resolve) => {
     wx.getFileSystemManager().readFile({
       filePath,
       success: ({ data }) => resolve(typeof data === 'string' ? null : data),
@@ -192,7 +230,7 @@ function readFile(filePath: string): Promise<ArrayBuffer | null> {
 
 export function prepareImage({ imagePath }: Source): Promise<ImageFile> {
   return serialize(async () => {
-    const info = await new Promise<WechatMiniprogram.GetImageInfoSuccessCallbackResult>((resolve, reject) => {
+    const info = await imageIO<WechatMiniprogram.GetImageInfoSuccessCallbackResult>('读取图片信息超时', (resolve, reject) => {
       wx.getImageInfo({ src: imagePath, success: resolve, fail: () => reject(new Error('无法读取图片信息')) });
     });
     if (info.width < 2 || info.height < 2) throw new Error('图片尺寸太小');
@@ -220,7 +258,7 @@ export function prepareImage({ imagePath }: Source): Promise<ImageFile> {
       const resultPath = await exportJpeg(canvas, 0.96);
       return { imagePath: resultPath, width: canvas.width, height: canvas.height };
     } finally {
-      if (rawPath) wx.getFileSystemManager().unlink({ filePath: rawPath, fail: () => undefined });
+      if (rawPath) discardImage(rawPath);
     }
   });
 }
